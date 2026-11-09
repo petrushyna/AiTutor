@@ -88,15 +88,44 @@ will fail too — fix it here first.
 
 ### Using a smaller model
 
-`gemma4:26b` is the default because larger models are markedly better at reliably producing
-the **structured JSON output** the notebook demands. If you don't have the RAM:
+`gemma4:26b` is the default because it was measured to be the best local option: 9.4s
+per check with every expected grammar topic found (see [section 7b](#7b-choosing-a-model-the-benchmark)).
+It needs ~17 GB of RAM. If you don't have it:
 
 ```bash
 ollama pull llama3.1:8b
+TUTOR_MODEL=llama3.1:8b ./run.sh
 ```
 
-and change `model_name` in the model cell of the notebook. Expect more retries and
-occasional validation failures — the agents are configured with `retries=3` for this reason.
+That saves about a second and finds two thirds of the rules (topic F1 0.67 vs 1.00).
+Expect more retries and occasional validation failures — the agents are configured with
+`retries=3` for this reason.
+
+### The tuning (why a 26B model answers in 9s)
+
+`gemma4:26b` has a `thinking` capability and uses it by default, which cost **95% of its
+output tokens** and 96 of its 106 seconds. The shipped defaults switch that off and cap
+how much it writes:
+
+| Env var | Default | Why |
+| --- | --- | --- |
+| `TUTOR_REASONING_EFFORT` | `none` | thinking off: 106s → 13.8s, no accuracy lost |
+| `TUTOR_MAX_VIOLATIONS` | `4` | caps generation, and *improves* rule quality |
+| `TUTOR_EXPLANATION_WORDS` | `25` | caps generation |
+| `TUTOR_TEMPERATURE` | `0` | gemma4 ships with 1, which made run times swing 86–369s |
+
+Confirm what a running server is actually using — a stale `uvicorn --reload` answers
+with the environment it was *started* with:
+
+```bash
+curl -s http://localhost:8003/health | python3 -m json.tool
+```
+
+To get the untuned behaviour back, set any of them to empty or `0`:
+
+```bash
+TUTOR_REASONING_EFFORT= TUTOR_MAX_VIOLATIONS=0 ./run.sh
+```
 
 ---
 
@@ -270,6 +299,126 @@ print(render(result))
 ```
 
 `await` works directly because Jupyter already runs an event loop.
+
+---
+
+## 7b. Choosing a model: the benchmark
+
+The tutor has to ship on a model that **runs locally** and answers **quickly**, so
+`scripts/greenpt_benchmark.py` measures both at once. Local Ollama models are the
+candidates; the hosted [GreenPT](https://docs.greenpt.ai/models) models are measured as
+the quality ceiling to aim at. They are ranked in **separate tables** — a model on
+someone else's GPU is a target, not a deployable option.
+
+GreenPT speaks the OpenAI-compatible API, so nothing in the grammar logic changes
+between the two: only `base_url` and the key, which is what `RunConfig` injects.
+
+```bash
+# Local candidates only. No API key, nothing leaves the machine.
+python scripts/greenpt_benchmark.py --provider local --no-judge
+
+# Find a tuning that is fast enough locally (prompt size / answer size).
+python scripts/greenpt_benchmark.py --provider local --no-judge \
+    --reference-chars 0 1500 --max-violations 0 4 --explanation-words 25
+
+# The hosted ceiling, with the LLM judge grading the explanations.
+export GREENPT_API_KEY=sk-...           # from https://greenpt.ai
+python scripts/greenpt_benchmark.py --provider all
+python scripts/greenpt_benchmark.py --list-models    # check the key works
+```
+
+### What is measured
+
+| Metric | How |
+| --- | --- |
+| latency | `perf_counter` around each agent call — detection and explanation separately, so you can see *which* stage is slow |
+| tokens | input/output counts the server reports. Input ≈ prefill time, output ≈ generation time |
+| output mode | each model is retried `tool` → `native` → `prompted`; the mode it settled on is reported, so a missing tool-calling capability is never mistaken for bad grammar |
+| topic F1 | reported rule names are mapped onto *New Round-Up 5* chapter names, then compared with the answer key. Deterministic, no judge needed |
+| schema validity | fraction of violations actually *filled in* — pydantic guarantees the fields exist, not that `rule` is non-empty or that the example pair differs |
+| leak rate | share of violations that quote the learner's own words back at them, which the product forbids. Checked deterministically (4+ shared words, or a verbatim error from the answer key), so it still works under `--no-judge` |
+| fallback rate | share of runs whose preferred output mode *threw* and only succeeded after retrying in a weaker one. Both local models do this intermittently, and in production — where one mode is configured — that is a failed request, not a slower one |
+| judge accuracy / grounding | one hosted model (default `glm-5.3`) grades each explanation 0–5 against the answer key |
+
+### The score
+
+```
+(60% quality + 40% speed) x reliability x (1 - 30% x leak rate)
+
+speed       = budget / (budget + median_seconds)
+reliability = (runs - failures) / runs  x  (1 - 50% x fallback rate)
+```
+
+A model at the `--latency-budget` (default 10s) scores 0.5 on speed, and triple the
+budget scores 0.25. A decay rather than a cutoff: a hard threshold would rank a 9.9s
+model far above a 10.1s one, which is noise, not signal.
+
+Leaking is a graded 30% penalty rather than a zero because *every* model measured so
+far leaks; zeroing them would flatten the table and rank nothing. Revisit that once the
+explain prompt actually prevents it.
+
+### The latency levers
+
+| Lever | Env var | Flag | Cuts | Default |
+| --- | --- | --- | --- | --- |
+| thinking budget | `TUTOR_REASONING_EFFORT` | `--reasoning-effort` | generation | `none` |
+| how many violations may be reported | `TUTOR_MAX_VIOLATIONS` | `--max-violations` | generation | `4` |
+| words per explanation | `TUTOR_EXPLANATION_WORDS` | `--explanation-words` | generation | `25` |
+| sampling temperature | `TUTOR_TEMPERATURE` | `--temperature` | variance | `0` |
+| reference material in the explain prompt | `TUTOR_REFERENCE_CHARS` | `--reference-chars` | prefill | off |
+
+On a local model **generation dominates, not the prompt** — the opposite of what the
+hosted numbers suggest, which is why both sides are measured rather than assumed:
+
+- `llama3.1:8b` spent 29.7s of a 33.3s run emitting 1482 tokens.
+- `gemma4:26b` emitted 5175 output tokens to produce a 218-token answer: ~95% of it was
+  *thinking*, which the model has as a capability and uses by default.
+- Capping the reference material to 2500 chars cut the prompt from 9644 to 3416 input
+  tokens and changed the median run time by **0.0s**. Prefill is free here; that lever
+  is left off because trimming only risks dropping useful grammar material.
+
+### Measured result (M5 Pro, 48 GB, Ollama)
+
+`sample-london`, 3 repeats, `--no-judge`:
+
+| model | tuning | median | topic F1 | schema | leak | fallback |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gemma4:26b` | **the defaults above** | **9.4s** | **1.00** | 1.00 | 0% | 0% |
+| `gemma4:26b` | uncapped, thinking on | 106.0s | 1.00 | 1.00 | 0% | 0% |
+| `llama3.1:8b` | the defaults above | 8.4s | 0.67 | 1.00 | 0% | 0% |
+| `llama3.1:8b` | uncapped, thinking on | 13.6s | 0.33 | 1.00 | 33% | 50% |
+
+`gemma4:26b` got **7.7x faster with no loss of accuracy**, so it is the default. The
+caps also *improved* quality rather than trading it away: asked for its four most
+important findings, a model merges related mistakes under one rule — which maps onto
+the book's chapters better than a long list of near-duplicates — and it stops quoting
+the learner's own sentences (`llama3.1:8b` leak rate 33% → 0%).
+
+`llama3.1:8b` saves one second and finds two thirds of the rules, and uncapped it
+intermittently failed tool-mode output validation (50% fallback rate). It is the
+fallback for a smaller machine, not the choice.
+
+> **Caveat the metrics cannot see:** `--max-violations 4` caps *error-level* coverage.
+> The sample text has nine errors; the tuned pipeline reports four rules that cover all
+> three expected chapters (hence F1 1.00) but folds some individual errors away — "the
+> Big Ben" disappears into the general article rule. Topic F1 is blind to this by
+> construction. The judge's `missed_errors` field is not, so check it before raising or
+> lowering the cap:
+>
+> ```bash
+> export GREENPT_API_KEY=sk-...
+> python scripts/greenpt_benchmark.py --provider local --max-violations 4 6 0
+> ```
+
+### Ground truth
+
+`benchmark/ground_truth.json`: the one `SAMPLE_TEXT` from `englishTutor.py`, with all
+nine of its errors labelled by chapter. `acceptable_topics` are
+defensible-but-not-required answers, scored as neither a hit nor a false positive. Add
+cases by appending to `cases` — the harness needs no change.
+
+Results print as ranked tables and are written to
+`benchmark/results/<timestamp>.{json,md}` (the JSON keeps every individual run).
 
 ---
 
